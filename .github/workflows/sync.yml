@@ -1,0 +1,56 @@
+name: Sync Liu guide
+on:
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: sync-guide
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository_owner == 'lkcfqy' && github.ref == 'refs/heads/auto-sync'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check both histories and prepare a fast-forward
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=${GITHUB_REPOSITORY#*/}
+          case "$name" in writing-guide|figure-guide|ai-paper-checking) ;; *) exit 1 ;; esac
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main refs/heads/auto-sync:refs/remotes/origin/auto-sync
+          git fetch --no-tags "https://github.com/zlab-princeton-internal/$name.git" refs/heads/main:refs/remotes/upstream/main
+          head=$(git rev-parse upstream/main)
+          echo "Official main: $head"
+          git merge-base --is-ancestor origin/main "$head" || { echo "::error::Fork main has diverged. No changes pushed."; exit 1; }
+          git merge-base --is-ancestor origin/main origin/auto-sync || { echo "::error::Unexpected branch history. Review manually."; exit 1; }
+          git diff --quiet origin/main origin/auto-sync -- . ':(exclude).github/workflows/sync.yml' || { echo "::error::Personal changes found. No changes pushed."; exit 1; }
+          if git cat-file -e "$head:.github/workflows" 2>/dev/null; then
+            echo "::error::Upstream workflows require manual review."
+            exit 1
+          fi
+          if [ "$(git rev-parse origin/main)" = "$head" ]; then
+            echo "Both branches are current."
+            exit 0
+          fi
+          tree=$(git merge-tree --write-tree origin/auto-sync "$head")
+          git diff --quiet "$head" "$tree" -- . ':(exclude).github/workflows/sync.yml'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          merge=$(git commit-tree "$tree" -p origin/auto-sync -p "$head" -m "Sync upstream main at $head")
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+      - name: Update both branches together without force
+        if: steps.prepare.outputs.merge != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE: ${{ steps.prepare.outputs.merge }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh auth setup-git --hostname github.com
+          git push --atomic origin "refs/remotes/upstream/main:refs/heads/main" "$MERGE:refs/heads/auto-sync"
